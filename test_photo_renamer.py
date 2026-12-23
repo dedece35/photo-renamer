@@ -3,6 +3,7 @@ import ctypes
 import errno
 import logging
 import os
+import stat
 import subprocess
 import sys
 import unittest
@@ -61,7 +62,7 @@ class RenameTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stderr, "")
                 for text in (
-                    "Renomme en lot", "--directory", "--csv", "--name-column", "--date-column",
+                    "Renomme en lot", "--directory", "--csv", "--csv-name-column", "--csv-date-column",
                     "--yolo", "simulation", "--log-level", "imgName", "originalCreationDate", "Photo Details.csv",
                 ):
                     self.assertIn(text, result.stdout)
@@ -76,7 +77,8 @@ class RenameTests(unittest.TestCase):
 
         simulation = subprocess.run(command, input="o\n", capture_output=True, text=True, check=False)
         self.assertEqual(simulation.returncode, 0, simulation.stderr)
-        self.assertIn(f"DRY-RUN : le fichier {name!r} doit être renommé en '{prefix}_{name}'", simulation.stderr)
+        self.assertIn("Bilan final : 1 fichier(s) à renommer (DRY-RUN)", simulation.stderr)
+        self.assertNotIn("DRY-RUN : le fichier", simulation.stderr)
         self.assertNotIn("Lancer le renommage", simulation.stderr)
         self.assertTrue(source.is_file())
 
@@ -100,7 +102,7 @@ class RenameTests(unittest.TestCase):
         self.assertNotIn("Lancer le renommage", simulation.stderr)
         for name, _, prefix in EXAMPLES:
             self.assertIn(
-                f"INFO: DRY-RUN : le fichier {name!r} doit être renommé en {f'{prefix}_{name}'!r}",
+                f"DEBUG: DRY-RUN : le fichier {name!r} doit être renommé en {f'{prefix}_{name}'!r}",
                 simulation.stderr,
             )
             self.assertTrue((self.directory / name).exists())
@@ -127,7 +129,7 @@ class RenameTests(unittest.TestCase):
 
         for options in (("--dry-run",), ()):
             with self.subTest(options=options):
-                result = self.run_cli("--name-column", "Nom", "--date-column", "Creation", *options)
+                result = self.run_cli("--csv-name-column", "Nom", "--csv-date-column", "Creation", *options)
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertIn("ERROR: Fichier absent du CSV : 'sans-csv.JPG'", result.stderr)
                 self.assertIn("Erreurs bloquantes : 1", result.stderr)
@@ -203,7 +205,7 @@ class RenameTests(unittest.TestCase):
     def test_invalid_csv_location_or_column_options_are_rejected(self):
         cases = (
             (("--csv", "../export.csv"), "--csv attend un nom de fichier"),
-            (("--date-column", "imgName"), "doivent être distinctes"),
+            (("--csv-date-column", "imgName"), "doivent être distinctes"),
             ((), "le CSV doit être un fichier ordinaire"),
         )
         (self.directory / self.csv_name).mkdir()
@@ -288,22 +290,30 @@ class RenameTests(unittest.TestCase):
         for name in (kept[0], removed_present[0]):
             (self.directory / name).touch()
 
-        for options in (("--dry-run", "--log-level", "DEBUG"), ()):
+        for options in (("--dry-run",), ("--dry-run", "--log-level", "DEBUG"), ("--log-level", "DEBUG")):
             with self.subTest(options=options):
                 result = self.run_cli(*options)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                if options:
-                    self.assertIn(
-                        f"Fichier marqué supprimé dans le CSV, non renommé : {removed_present[0]!r}", result.stderr,
-                    )
+                self.assertEqual(
+                    f"Fichier marqué supprimé dans le CSV, non renommé : {removed_present[0]!r}" in result.stderr,
+                    "DEBUG" in options,
+                )
                 self.assertIn("Fichiers à renommer selon le CSV : 1", result.stderr)
                 self.assertIn("Fichiers marqués supprimés dans le CSV (non renommés) : 2", result.stderr)
                 report = result.stderr[result.stderr.index("Bilan final"):]
-                self.assertIn(
-                    f"Fichiers supprimés DONC non renommés : 2\n  {removed_present[0]!r}\n  {removed_absent[0]!r}",
-                    report,
-                )
+                if "DEBUG" in options:
+                    self.assertIn(
+                        "Fichiers marqués comme 'supprimé' DONC non renommés : 2\n"
+                        "Liste des fichiers marqués comme 'supprimé' :\n"
+                        f"  {removed_present[0]!r}\n  {removed_absent[0]!r}",
+                        report,
+                    )
+                else:
+                    self.assertIn("Fichiers marqués comme 'supprimé' DONC non renommés : 2", report)
+                    self.assertNotIn("Liste des fichiers marqués", report)
+                    self.assertNotIn(repr(removed_present[0]), report)
                 self.assertNotIn("Type d'erreur", report)
+        self.assertIn(f"DEBUG: Renommé : {kept[0]!r} -> '{kept[2]}_{kept[0]}'", result.stderr)
         self.assertTrue((self.directory / f"{kept[2]}_{kept[0]}").is_file())
         self.assertTrue((self.directory / removed_present[0]).is_file())
         self.assertFalse((self.directory / f"{removed_present[2]}_{removed_present[0]}").exists())
@@ -609,5 +619,345 @@ class RenameTests(unittest.TestCase):
         ])
 
 
+class MassiveModeTests(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+
+    def make_photos(self, relative, entries, files=None, csv_name="Photo Details.csv"):
+        directory = self.root / relative
+        directory.mkdir(parents=True)
+        with (directory / csv_name).open("w", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(("imgName", "originalCreationDate", "deleted"))
+            writer.writerows(entries)
+        for name in files if files is not None else [entry[0] for entry in entries if entry[2] == "no"]:
+            (directory / name).write_text(name)
+        return directory
+
+    def run_massive(self, *options, confirmation="o\n", pattern="Album*"):
+        return subprocess.run(
+            [sys.executable, str(Path(photo_renamer.__file__).resolve()), "--directory", str(self.root),
+             "--massive", "--sub-directory-pattern", pattern, *options],
+            input=confirmation, capture_output=True, text=True, check=False,
+        )
+
+    def test_massive_mode_renames_every_photos_directory_after_one_confirmation(self):
+        (name1, date1, prefix1), (name2, date2, prefix2), (deleted, date3, _) = EXAMPLES[:3]
+        album1 = self.make_photos("Album 2023/Photos", [(name1, date1, "no"), (deleted, date3, "yes")])
+        album2 = self.make_photos("Album 2024/Photos", [(name2, date2, "no")])
+        (self.root / "Album 2023" / "Divers").mkdir()
+        (self.root / "Album vide").mkdir()
+        (self.root / "Archives").mkdir()
+        (self.root / "notes.txt").touch()
+        (self.root / "Album 2024" / "lisez-moi.txt").touch()
+
+        simulation = self.run_massive("--log-level", "DEBUG", pattern="Album *")
+        self.assertEqual(simulation.returncode, 1, simulation.stderr)
+        for expected in (
+            "Mode massif : 3 sous-répertoire(s) conforme(s) au motif 'Album *', 2 répertoire(s) 'Photos' trouvé(s)",
+            "Fichiers prêts à être renommés : 2",
+            "Erreurs bloquantes : 0 ; erreurs non bloquantes : 3",
+            f"DRY-RUN : le fichier 'Album 2023/Photos/{name1}' doit être renommé en "
+            f"'Album 2023/Photos/{prefix1}_{name1}'",
+            f"DRY-RUN : le fichier 'Album 2024/Photos/{name2}' doit être renommé en "
+            f"'Album 2024/Photos/{prefix2}_{name2}'",
+            "Sous-répertoire non conforme au motif 'Album *' |      1 | 'Archives/'",
+            "Sous-répertoire autre que 'Photos'              |      1 | 'Album 2023/Divers/'",
+            "Répertoire 'Photos' absent                      |      1 | 'Album vide/'",
+            "Fichiers marqués comme 'supprimé' DONC non renommés : 1\n"
+            f"Liste des fichiers marqués comme 'supprimé' :\n  'Album 2023/Photos/{deleted}'",
+        ):
+            self.assertIn(expected, simulation.stderr)
+        self.assertNotIn("Lancer le renommage", simulation.stderr)
+        self.assertTrue((album1 / name1).is_file())
+
+        result = self.run_massive("--yolo", pattern="Album *")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stderr.count("Lancer le renommage"), 1)
+        self.assertIn("Bilan final : 2 fichier(s) renommé(s) ; 0 fichier(s) en erreur de renommage.", result.stderr)
+        self.assertEqual((album1 / f"{prefix1}_{name1}").read_text(), name1)
+        self.assertEqual((album2 / f"{prefix2}_{name2}").read_text(), name2)
+        self.assertTrue((self.root / "notes.txt").is_file())
+
+    def test_blocking_error_in_one_photos_directory_blocks_the_whole_batch(self):
+        (name1, date1, prefix1), (name2, date2, prefix2) = EXAMPLES[:2]
+        album1 = self.make_photos("Album1/Photos", [(name1, date1, "no")])
+        album2 = self.make_photos("Album2/Photos", [(name2, date2, "no")], files=[name2, "intrus.JPG"])
+        self.make_photos("Album3/Photos", [], csv_name="autre.csv")
+        (self.root / "Album4" / "Photos").mkdir(parents=True)
+        (self.root / "Album4" / "Photos" / "Photo Details.csv").write_text("imgName,originalCreationDate\n")
+
+        result = self.run_massive("--yolo")
+
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("Vérification préalable en échec : aucun renommage lancé.", result.stderr)
+        self.assertNotIn("Lancer le renommage", result.stderr)
+        self.assertIn("ERROR: Fichier absent du CSV : 'Album2/Photos/intrus.JPG'", result.stderr)
+        self.assertIn("Fichier CSV introuvable : 'Album3/Photos/'", result.stderr)
+        self.assertIn("CSV invalide : 'Album4/Photos/'", result.stderr)
+        self.assertIn("Erreurs bloquantes : 3", result.stderr)
+        self.assertTrue((album1 / name1).is_file())
+        self.assertFalse((album1 / f"{prefix1}_{name1}").exists())
+        self.assertTrue((album2 / name2).is_file())
+
+    def test_every_lot_is_checked_and_first_blocking_lot_blocks_all_renames(self):
+        (name1, date1, _), (name2, date2, prefix2), (name3, date3, _) = EXAMPLES[:3]
+        first = self.make_photos("Album1/Photos", [(name1, date1, "no")])
+        valid = self.make_photos("Album2/Photos", [(name2, date2, "no")])
+        last = self.make_photos("Album3/Photos", [(name3, date3, "no")], files=[name3, "intrus.JPG"])
+        (first / name1).chmod(0o444)
+        self.addCleanup((first / name1).chmod, 0o644)
+        real_access = os.access
+
+        def no_write_on_first(path, mode, **kwargs):
+            if Path(path) == first / name1 and mode & os.W_OK:
+                return False
+            return real_access(path, mode, **kwargs)
+
+        with patch.object(os, "access", side_effect=no_write_on_first), \
+                patch.object(photo_renamer, "rename_without_overwrite") as rename, \
+                patch("builtins.input") as confirm, redirect_stderr(StringIO()) as stderr:
+            with self.assertLogs(photo_renamer.LOG) as logs:
+                result = photo_renamer.run(
+                    self.root, "Photo Details.csv", "imgName", "originalCreationDate",
+                    dry_run=False, sub_directory_pattern="Album*",
+                )
+
+        self.assertEqual(result, 1)
+        rename.assert_not_called()
+        confirm.assert_not_called()
+        output = stderr.getvalue()
+        self.assertIn("3 répertoire(s) 'Photos' trouvé(s)", output)
+        self.assertIn("Erreurs bloquantes : 2", output)
+        self.assertIn("Vérification préalable en échec : aucun renommage lancé.", output)
+        self.assertIn(f"'Album1/Photos/{name1}'", output)
+        self.assertIn("'Album3/Photos/intrus.JPG'", output)
+        self.assertNotIn("Bilan final", output)
+        self.assertNotIn("Renommé", "\n".join(logs.output))
+        self.assertTrue((valid / name2).is_file())
+        self.assertFalse((valid / f"{prefix2}_{name2}").exists())
+
+    def test_unreadable_directories_are_reported(self):
+        name, raw_date, _ = EXAMPLES[0]
+        self.make_photos("Album1/Photos", [(name, raw_date, "no")])
+        locked = self.root / "Album2"
+        locked.mkdir()
+        real_scandir = os.scandir
+
+        def restricted_scandir(path):
+            if Path(path) == locked:
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+            return real_scandir(path)
+
+        with patch.object(os, "scandir", side_effect=restricted_scandir), redirect_stderr(StringIO()):
+            with self.assertLogs(photo_renamer.LOG) as logs:
+                result = photo_renamer.run(
+                    self.root, "Photo Details.csv", "imgName", "originalCreationDate",
+                    dry_run=True, sub_directory_pattern="Album*",
+                )
+        self.assertEqual(result, 1)
+        self.assertIn("Sous-répertoire non parcourable : 'Album2/'", "\n".join(logs.output))
+
+        missing = self.run_massive("--directory", str(self.root / "absent"))
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn("Répertoire de travail non parcourable", missing.stderr)
+
+    def test_root_entry_that_cannot_be_examined_is_reported(self):
+        entry = Mock()
+        entry.name = "Album1"
+        entry.is_dir.side_effect = PermissionError(errno.EACCES, "Permission denied")
+        errors = {}
+        with patch.object(os, "scandir") as scan, self.assertLogs(photo_renamer.LOG):
+            scan.return_value.__enter__.return_value = iter([entry])
+            targets, matching = photo_renamer.find_photo_directories(self.root, "Album*", "Photos", errors)
+        self.assertEqual((targets, matching), ([], 0))
+        self.assertEqual(errors, {"Sous-répertoire non parcourable": ["Album1/"]})
+
+    def test_massive_mode_uses_default_sub_directory_pattern(self):
+        name, raw_date, prefix = EXAMPLES[0]
+        photos = self.make_photos("Photos iCloud Lot 1/Photos", [(name, raw_date, "no")])
+        (self.root / "Album 2023").mkdir()
+        result = subprocess.run(
+            [sys.executable, str(Path(photo_renamer.__file__).resolve()), "--directory", str(self.root),
+             "--massive", "--yolo"],
+            input="o\n", capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("motif 'Photos iCloud Lot*', 1 répertoire(s) 'Photos' trouvé(s)", result.stderr)
+        self.assertIn("'Album 2023/'", result.stderr)
+        self.assertEqual((photos / f"{prefix}_{name}").read_text(), name)
+
+    def test_massive_options_are_validated(self):
+        script = str(Path(photo_renamer.__file__).resolve())
+        for options, message in (
+            (("--massive", "--sub-directory-pattern", ""), "--sub-directory-pattern doit être non vide"),
+            (("--massive", "--sub-directory-pattern", "a/b"), "--sub-directory-pattern doit être non vide"),
+            (("--massive", "--sub-directory-pattern", "A*", "--photos-directory", "a/b"), "--photos-directory"),
+            (("--sub-directory-pattern", "A*"), "n'est utilisable qu'avec --massive"),
+        ):
+            with self.subTest(options=options):
+                result = subprocess.run(
+                    [sys.executable, script, "--directory", str(self.root), *options],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(message, result.stderr)
+
+    def test_custom_photos_directory_name(self):
+        name, raw_date, prefix = EXAMPLES[0]
+        album = self.make_photos("Album1/Images", [(name, raw_date, "no")])
+        result = self.run_massive("--photos-directory", "Images", "--yolo")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((album / f"{prefix}_{name}").is_file())
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class MoveTests(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.source = self.root / "source"
+        self.target = self.root / "triées"
+        self.source.mkdir()
+        self.target.mkdir()
+
+    def write_lot(self, directory, entries, files=None):
+        directory.mkdir(parents=True, exist_ok=True)
+        with (directory / "Photo Details.csv").open("w", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(("imgName", "originalCreationDate", "deleted"))
+            writer.writerows(entries)
+        for name in files if files is not None else [entry[0] for entry in entries if entry[2] == "no"]:
+            (directory / name).write_text(name)
+
+    def run_cli(self, *options, target=None):
+        return subprocess.run(
+            [sys.executable, str(Path(photo_renamer.__file__).resolve()), "--directory", str(self.source),
+             "--directory-to-move", str(self.target if target is None else target), *options],
+            input="o\n", capture_output=True, text=True, check=False,
+        )
+
+    def run_direct(self, **options):
+        with patch("builtins.input", return_value="o"), redirect_stderr(StringIO()) as stderr:
+            with self.assertLogs(photo_renamer.LOG, logging.DEBUG) as logs:
+                result = photo_renamer.run(
+                    self.source, "Photo Details.csv", "imgName", "originalCreationDate",
+                    directory_to_move=self.target, **options,
+                )
+        return result, stderr.getvalue() + "\n".join(logs.output)
+
+    def test_renamed_files_are_moved_without_copy_and_others_stay(self):
+        (name, raw_date, prefix), (deleted, date2, _) = EXAMPLES[:2]
+        self.write_lot(self.source, [(name, raw_date, "no"), (deleted, date2, "yes")], files=[name, deleted])
+        inode = (self.source / name).stat().st_ino
+        moved = self.target / f"{prefix}_{name}"
+
+        simulation = self.run_cli("--log-level", "DEBUG")
+        self.assertEqual(simulation.returncode, 0, simulation.stderr)
+        self.assertIn(f"Déplacement des fichiers renommés vers : {self.target}", simulation.stderr)
+        self.assertIn(f"DRY-RUN : le fichier {name!r} doit être renommé en {str(moved)!r}", simulation.stderr)
+        self.assertIn("Bilan final : 1 fichier(s) à renommer et déplacé(s) (DRY-RUN)", simulation.stderr)
+        self.assertTrue((self.source / name).is_file())
+        self.assertFalse(moved.exists())
+
+        result = self.run_cli("--yolo", "--log-level", "DEBUG")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"Renommé : {name!r} -> {str(moved)!r}", result.stderr)
+        self.assertIn("Bilan final : 1 fichier(s) renommé(s) et déplacé(s)", result.stderr)
+        self.assertEqual(moved.read_text(), name)
+        self.assertEqual(moved.stat().st_ino, inode)
+        self.assertFalse((self.source / name).exists())
+        self.assertFalse((self.source / f"{prefix}_{name}").exists())
+        self.assertTrue((self.source / "Photo Details.csv").is_file())
+        self.assertTrue((self.source / deleted).is_file())
+
+    def test_invalid_move_directory_blocks_everything(self):
+        name, raw_date, prefix = EXAMPLES[0]
+        self.write_lot(self.source, [(name, raw_date, "no")])
+        a_file = self.root / "fichier.txt"
+        a_file.touch()
+        for target, detail in (
+            (self.root / "absent", "No such file"),
+            (a_file, "n'est pas un répertoire"),
+            (self.source, None),
+        ):
+            with self.subTest(target=target):
+                result = self.run_cli("--yolo", target=target)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("Vérification préalable en échec : aucun renommage lancé.", result.stderr)
+                self.assertNotIn("Lancer le renommage", result.stderr)
+                if detail:
+                    self.assertIn(f"Répertoire de déplacement invalide : {str(target)!r} : {detail}", result.stderr)
+                else:
+                    self.assertIn("Répertoire de déplacement identique au répertoire source", result.stderr)
+                self.assertTrue((self.source / name).is_file())
+
+        real_access = os.access
+        with patch.object(
+            os, "access", side_effect=lambda path, mode, **kw: path != os.fspath(self.target) and real_access(path, mode, **kw),
+        ):
+            result, output = self.run_direct(dry_run=False)
+        self.assertEqual(result, 1)
+        self.assertIn("droits d'écriture ou de traversée insuffisants", output)
+        self.assertTrue((self.source / name).is_file())
+
+    def test_other_filesystem_and_existing_destination_are_blocking(self):
+        (name1, date1, prefix1), (name2, date2, _) = EXAMPLES[:2]
+        self.write_lot(self.source, [(name1, date1, "no"), (name2, date2, "no")])
+        (self.target / f"{prefix1}_{name1}").write_text("déjà là")
+        real_stat = os.stat
+
+        def other_device(path, *args, **kwargs):
+            info = real_stat(path, *args, **kwargs)
+            if os.fspath(path) == os.fspath(self.source):
+                values = list(info[:10])
+                values[stat.ST_DEV] += 1
+                return os.stat_result(values)
+            return info
+
+        with patch.object(os, "stat", side_effect=other_device), \
+                patch.object(photo_renamer, "rename_without_overwrite") as rename:
+            result, output = self.run_direct(dry_run=False)
+        self.assertEqual(result, 1)
+        rename.assert_not_called()
+        self.assertIn("Répertoire de déplacement sur un autre système de fichiers", output)
+        self.assertIn(f"Destination déjà présente dans le répertoire de déplacement : {name1!r}", output)
+        self.assertIn("Erreurs bloquantes : 2", output)
+        self.assertEqual((self.target / f"{prefix1}_{name1}").read_text(), "déjà là")
+        self.assertTrue((self.source / name2).is_file())
+
+    def test_massive_mode_moves_all_lots_flat_and_blocks_duplicate_final_names(self):
+        (name1, date1, prefix1), (name2, date2, prefix2) = EXAMPLES[:2]
+        lot1 = self.source / "Photos iCloud Lot 1" / "Photos"
+        lot2 = self.source / "Photos iCloud Lot 2" / "Photos"
+        self.write_lot(lot1, [(name1, date1, "no")])
+        self.write_lot(lot2, [(name2, date2, "no")])
+
+        result = self.run_cli("--massive", "--yolo")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Bilan final : 2 fichier(s) renommé(s) et déplacé(s)", result.stderr)
+        self.assertEqual((self.target / f"{prefix1}_{name1}").read_text(), name1)
+        self.assertEqual((self.target / f"{prefix2}_{name2}").read_text(), name2)
+
+        self.write_lot(lot1, [(name1, date1, "no")])
+        self.write_lot(lot2, [(name1, date1, "no")])
+        (self.target / f"{prefix1}_{name1}").unlink()
+        duplicate = self.run_cli("--massive", "--yolo")
+        self.assertEqual(duplicate.returncode, 1, duplicate.stderr)
+        self.assertNotIn("Lancer le renommage", duplicate.stderr)
+        self.assertIn("Nom final en double dans le répertoire de déplacement |      2 | "
+                      f"'Photos iCloud Lot 1/Photos/{name1}'", duplicate.stderr)
+        self.assertIn(f"'Photos iCloud Lot 2/Photos/{name1}'", duplicate.stderr)
+        self.assertTrue((lot1 / name1).is_file())
+        self.assertTrue((lot2 / name1).is_file())
+
+    def test_empty_move_directory_is_rejected(self):
+        result = self.run_cli(target="")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--directory-to-move ne peut pas être vide", result.stderr)

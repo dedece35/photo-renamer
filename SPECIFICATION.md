@@ -53,7 +53,7 @@ et sa casse. Le contenu du fichier est inchangé.
   - `originalCreationDate` : date de création à utiliser comme préfixe ;
   - `deleted` : indique si le fichier est supprimé (`yes`) ou non (`no`).
 - L’utilisateur peut fournir d’autres noms de colonnes au lancement
-  (`--name-column`, `--date-column`, `--deleted-column`). Les trois
+  (`--csv-name-column`, `--csv-date-column`, `--csv-deleted-column`). Les trois
   noms doivent être distincts et apparaître exactement une fois chacun dans
   l’en-tête, avec la même casse.
 - Un champ qui contient une virgule, comme la date de l’exemple, doit être
@@ -73,8 +73,10 @@ et sa casse. Le contenu du fichier est inchangé.
   contrôlée. Son nom doit en revanche être valide et unique dans le CSV.
 - Un fichier supprimé n’est pas compté parmi les fichiers à renommer et ne
   génère aucune erreur, qu’il soit présent ou non dans le répertoire.
-- Le rapport final contient une section `Fichiers supprimés DONC non renommés`
-  qui indique leur nombre, puis leurs noms, un fichier par ligne.
+- Le rapport final contient une section `Fichiers marqués comme 'supprimé' DONC non renommés`
+  qui indique leur nombre. Uniquement avec `--log-level DEBUG`, elle est
+  suivie du titre `Liste des fichiers marqués comme 'supprimé'` et de la
+  liste complète de leurs noms, un fichier par ligne.
 - Les noms de fichiers doivent être non vides et ne peuvent être ni `.` ni
   `..`, ni contenir `/`, `\` ou un caractère nul.
 - Les doublons dans la colonne du nom de fichier sont invalides.
@@ -98,7 +100,7 @@ une date civile impossible (par exemple le 31 juin) bloque le lot.
 
 - **Simulation (mode par défaut, sans option)** : effectue les mêmes vérifications préalables
   que l’exécution réelle et suit le même déroulement. L’appel de renommage est
-  remplacé par un message `INFO` pour chaque fichier :
+  remplacé par un message `DEBUG` pour chaque fichier :
   `DRY-RUN : le fichier 'NOM_AVANT' doit être renommé en 'NOM_APRES'`.
   Aucun fichier n’est modifié et aucune confirmation n’est demandée.
 - **Exécution réelle (`--yolo`)** : renomme les fichiers originaux directement dans le
@@ -109,6 +111,67 @@ une date civile impossible (par exemple le 31 juin) bloque le lot.
   Si aucun fichier n’est admissible, la confirmation n’est pas demandée.
   Aucun répertoire temporaire, fichier de remplacement ni copie des données
   n’est créé.
+
+### 2.5 bis Mode massif (`--massive`)
+
+Le mode massif traite une arborescence de sous-répertoires en un seul lot.
+
+- **Niveau N** : répertoire de travail racine, fourni par `--directory`
+  (obligatoire). Il ne contient pas les fichiers à renommer.
+- **Niveau N+1** : sous-répertoires directs de la racine. Seuls ceux dont le
+  nom respecte `--sub-directory-pattern` (par défaut `Photos iCloud Lot*`) sont
+  parcourus. Le motif est simple et sensible à la casse : `*` pour toute
+  suite de caractères, `?` pour un caractère, `[...]` pour un caractère parmi
+  une liste. Exemple : `Photos iCloud Lot*`.
+- **Niveau N+2** : sous-répertoire de nom fixe, `Photos` par défaut
+  (`--photos-directory`). Les fichiers à renommer et leur CSV se trouvent
+  uniquement dans ce répertoire. Chaque répertoire `Photos` a son propre CSV.
+
+Règles de parcours :
+
+- Un sous-répertoire de niveau N+1 non conforme au motif est ignoré et
+  signalé en erreur non bloquante.
+- Un sous-répertoire de niveau N+2 autre que `Photos` est ignoré et signalé en
+  erreur non bloquante.
+- Un sous-répertoire conforme au motif mais sans répertoire `Photos` est
+  signalé en erreur non bloquante.
+- Les fichiers isolés aux niveaux N et N+1 sont ignorés sans erreur. Les
+  liens symboliques vers des répertoires ne sont pas suivis.
+- Les erreurs indiquent le chemin relatif complet depuis le niveau N, par
+  exemple `'Photos iCloud Lot 1/Divers/'` ou `'Photos iCloud Lot 1/Photos/IMG_4382.MOV'`.
+
+Règles de traitement :
+
+- Chaque répertoire `Photos` subit les mêmes contrôles qu’en mode simple.
+  Un problème de CSV, de droits ou d’inventaire dans un répertoire `Photos`
+  devient une erreur bloquante, signalée avec le chemin de ce répertoire.
+- **Toute erreur bloquante, quel que soit le répertoire, bloque tout le lot**.
+  Aucun fichier n’est renommé, dans aucun répertoire.
+- La vérification préalable porte sur toute l’arborescence avant le premier
+  renommage. Le bilan préalable et le rapport final sont globaux.
+- En mode réel (`--yolo`), une seule confirmation est demandée pour l’ensemble.
+- La racine illisible ou inexistante est une erreur fatale (code `1`).
+
+### 2.5 ter Déplacement des fichiers renommés (`--directory-to-move`)
+
+Avec `--directory-to-move RÉPERTOIRE`, chaque fichier renommé est **déplacé**
+(et non copié) dans ce répertoire, sous son nouveau nom. Sans cette option, le
+renommage reste sur place.
+
+- Le déplacement et le renommage sont une seule opération native, atomique et
+  exclusive : le fichier n’est ni copié ni lu, et aucune destination n’est écrasée.
+- Le répertoire de déplacement doit déjà exister, être un répertoire et être
+  accessible en écriture et en traversée. Il n’est jamais créé.
+- Il doit se trouver sur le **même système de fichiers** (même disque ou volume)
+  que chaque répertoire source et être différent de chacun d’eux.
+- En mode massif, tous les fichiers de tous les lots sont déplacés **à plat**
+  dans ce répertoire. Deux fichiers de lots différents qui produiraient le même
+  nom final constituent une erreur bloquante.
+- Le CSV et les fichiers marqués comme supprimés restent dans leur répertoire
+  d’origine.
+- En simulation, le message `DRY-RUN` indique le chemin complet de destination ;
+  le bilan final indique « fichier(s) à renommer et déplacé(s) » ou
+  « fichier(s) renommé(s) et déplacé(s) ».
 
 ### 2.6 Vérification préalable et traitement des erreurs
 
@@ -132,6 +195,13 @@ confirmation n’est demandée et aucun message `DRY-RUN` n’est produit.
 | Entrée du CSV qui désigne le CSV lui-même | Non bloquant : signaler au niveau `ERROR`, ne pas renommer le CSV et poursuivre avec les autres. |
 | Destination de renommage déjà existante | Non bloquant : ne jamais écraser cette destination ; signaler le fichier et poursuivre avec les autres. |
 | Erreur individuelle lors d’un renommage | Non bloquant : signaler le fichier concerné et poursuivre avec les autres opérations prévues. |
+| *Mode massif* : CSV, droits ou inventaire en échec dans un répertoire `Photos` | Bloquant pour tout le lot : signaler le répertoire concerné. |
+| *Mode massif* : sous-répertoire de niveau N+1 illisible | Bloquant pour tout le lot : signaler le sous-répertoire. |
+| *Mode massif* : sous-répertoire N+1 non conforme, sous-répertoire N+2 autre que `Photos`, ou `Photos` absent | Non bloquant : ignorer et signaler le chemin relatif. |
+| *Déplacement* : répertoire de déplacement absent, pas un répertoire ou sans droits d’écriture et de traversée | Bloquant pour tout le lot. |
+| *Déplacement* : répertoire de déplacement sur un autre système de fichiers qu’un répertoire source, ou identique à celui-ci | Bloquant pour tout le lot : signaler le répertoire source concerné. |
+| *Déplacement* : fichier de même nom final déjà présent dans le répertoire de déplacement | Bloquant : signaler chaque fichier concerné. |
+| *Déplacement* : même nom final produit par plusieurs fichiers (mode massif) | Bloquant : signaler chaque fichier concerné. |
 
 Le bilan préalable (état des lieux) rappelle le résultat des contrôles du CSV
 et du répertoire, le nombre de fichiers ordinaires trouvés dans le répertoire
@@ -147,8 +217,10 @@ peut encore le refuser.
   d’erreur standard. Les anomalies du tableau ci-dessus sont au niveau `ERROR`.
 - Les niveaux disponibles sont `DEBUG`, `INFO`, `WARN` et `ERROR` ;
   `INFO` est le niveau par défaut.
-- `--log-level` fixe le niveau minimal des journaux. `WARN` masque les
-  renommages réussis fichier par fichier, mais conserve les erreurs. Les
+- `--log-level` fixe le niveau minimal des journaux. Les renommages réussis
+  fichier par fichier (`Renommé : 'avant' -> 'après'`) et les messages
+  `DRY-RUN` de la simulation sont au niveau `DEBUG` : ils ne s’affichent qu’avec `--log-level DEBUG`. `WARN` conserve
+  les erreurs. Les
   bilans et la demande de confirmation restent visibles à tous les niveaux.
 - Le bilan final indique le nombre de fichiers renommés (ou à renommer en
   simulation) et le nombre de fichiers en erreur de renommage. S’il y a des
@@ -165,10 +237,12 @@ peut encore le refuser.
   ```
 
   Le même tableau est affiché lorsque la vérification préalable bloque le lot.
-- Le rapport final se termine toujours par la section des fichiers supprimés :
+- Le rapport final se termine toujours par le nombre de fichiers supprimés.
+  La liste de leurs noms n’est affichée qu’avec `--log-level DEBUG` :
 
   ```text
-  Fichiers supprimés DONC non renommés : 2
+  Fichiers marqués comme 'supprimé' DONC non renommés : 2
+  Liste des fichiers marqués comme 'supprimé' :
     'IMG_7698.HEIC'
     'IMG_9444.JPG'
   ```
@@ -203,21 +277,28 @@ les options et leurs valeurs par défaut, puis quitte sans lancer de traitement.
 python3 photo_renamer.py \
   --directory "/chemin/vers/les/fichiers" \
   [--csv "Photo Details.csv"] \
-  [--name-column imgName] \
-  [--date-column originalCreationDate] \
-  [--deleted-column deleted] \
+  [--csv-name-column imgName] \
+  [--csv-date-column originalCreationDate] \
+  [--csv-deleted-column deleted] \
+  [--massive [--sub-directory-pattern "Photos iCloud Lot*"] [--photos-directory Photos]] \
+  [--directory-to-move "/chemin/vers/la/destination"] \
   [--yolo] \
   [--log-level DEBUG|INFO|WARN|ERROR]
 ```
 
 `--directory` est obligatoire. `--csv` est facultatif : par défaut, le CSV
-recherché est `Photo Details.csv`. Il désigne un nom de fichier, pas un chemin. Les colonnes ont les valeurs par défaut indiquées à la section
+recherché est `Photo Details.csv`. Il désigne un nom de fichier, pas un chemin.
+En mode massif, `--directory` désigne la racine, `--sub-directory-pattern` vaut
+`Photos iCloud Lot*` par défaut (s'il est fourni : non vide, sans `/`) et `--photos-directory` doit être un nom simple.
+`--sub-directory-pattern` est refusé sans `--massive` (code `2`).
+`--directory-to-move` est facultatif et ne peut pas être vide (code `2`). Les colonnes ont les valeurs par défaut indiquées à la section
 2.3.
 
 ### 3.3 Séquence de traitement
 
 1. Valider les paramètres, le nom du CSV et la disponibilité du renommage
-   exclusif natif.
+   exclusif natif. Avec `--directory-to-move`, contrôler le répertoire de
+   déplacement (existence, type, droits).
 2. Vérifier que le CSV est un fichier ordinaire du répertoire. Ouvrir le CSV en lecture et
    vérifier l’en-tête avant de traiter les lignes de données.
 3. Charger les noms et dates du CSV, vérifier la structure, les noms, les
@@ -225,14 +306,22 @@ recherché est `Photo Details.csv`. Il désigne un nom de fichier, pas un chemin
 4. Vérifier les droits d’écriture et de traversée du répertoire.
 5. Parcourir le répertoire une seule fois et comparer, dans les deux sens, les
    fichiers ordinaires aux noms chargés depuis le CSV. Vérifier les droits des
-   fichiers candidats et repérer les collisions de destination.
+   fichiers candidats et repérer les collisions de destination (dans le
+   répertoire de déplacement s’il est fourni, après contrôle du même système
+   de fichiers). En mode déplacement, repérer aussi les noms finaux en double
+   entre lots.
 6. Afficher le bilan préalable. En cas d’erreur bloquante, afficher le tableau
    des erreurs et s’arrêter avec le code `1`.
 7. En mode réel (`--yolo`), s’il existe des fichiers admissibles, attendre la confirmation.
 8. En simulation, journaliser un message `DRY-RUN` par fichier à la place du
    renommage. En mode réel, revérifier l’identité des fichiers depuis
-   l’inventaire, renommer les candidats et signaler les échecs individuels.
+   l’inventaire, renommer (et déplacer le cas échéant) les candidats et
+   signaler les échecs individuels.
 9. Afficher le bilan final et retourner le code de sortie correspondant.
+
+En mode massif, les étapes 2 à 5 sont exécutées pour chaque répertoire
+`Photos` trouvé (étape 0 : parcours des niveaux N+1 et N+2). Les étapes 6 à 9
+sont exécutées une seule fois pour l’ensemble.
 
 Le traitement doit attendre la fin de la lecture et de la validation complète
 du CSV et l’absence d’erreur bloquante avant de modifier un seul fichier.
@@ -272,7 +361,11 @@ Seules les erreurs non bloquantes laissent les autres renommages se poursuivre.
 Les tests unitaires doivent couvrir les dates valides et invalides, les
 colonnes manquantes ou dupliquées, les CSV mal formés, les droits d’accès, les
 deux modes, la confirmation ou son absence, les correspondances absentes, les
-collisions, les entrées qui ne sont pas des fichiers ordinaires, les sources
+collisions, les entrées qui ne sont pas des fichiers ordinaires, le
+déplacement (succès sans copie, répertoire invalide, autre système de
+fichiers, destination existante, doublons entre lots), le mode
+massif (parcours, motif, écarts signalés, blocage global, confirmation
+unique, options), les sources
 remplacées après l’inventaire, le blocage du lot par
 les contrôles bloquants, le message `DRY-RUN`, le tableau d’erreurs, les appels
 natifs macOS et Linux et les erreurs de renommage. Le bilan doit distinguer les
@@ -298,5 +391,9 @@ Critères d’acceptation :
 À titre de mesure de référence, un lot synthétique de 50 000 fichiers a été
 traité sous macOS en **1,67 s en simulation** et **9,37 s en exécution réelle**,
 au niveau `WARN`, vérification préalable comprise et hors attente de la
-réponse utilisateur. Ces mesures sont indicatives : elles varient selon le
+réponse utilisateur. En mode massif, 50 répertoires `Photos` de 1 000 fichiers
+ont été traités en **1,66 s en simulation** et **7,90 s en exécution réelle**.
+Avec `--directory-to-move`, 50 000 fichiers ont été renommés et déplacés en
+**1,85 s en simulation** et **9,34 s en exécution réelle** (niveau `INFO`).
+Ces mesures sont indicatives : elles varient selon le
 matériel et le système de fichiers.
