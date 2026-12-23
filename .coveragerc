@@ -1,0 +1,4 @@
+[run]
+branch = True
+include = */photo_renamer.py
+patch = subprocess
